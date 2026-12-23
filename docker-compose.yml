@@ -1,0 +1,21 @@
+x-s: &s
+  build: .
+  env_file: .env
+  restart: unless-stopped
+services:
+  auth:
+    <<: *s
+    command: uvicorn auth.auth_service:app --host 0.0.0.0 --port 8000
+  markets:
+    <<: *s
+    command: uvicorn markets.markets_service:app --host 0.0.0.0 --port 8000
+  trading:
+    <<: *s
+    command: uvicorn trading.trading_service:app --host 0.0.0.0 --port 8000
+  gateway:
+    <<: *s
+    command: uvicorn gateway.gateway_service:app --host 0.0.0.0 --port 8000
+    ports: ["8080:8000"]
+  worker:
+    <<: *s
+    command: python -m worker.trade_worker
