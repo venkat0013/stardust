@@ -136,3 +136,5 @@ def history(id:int,range:str="1M"):
     if len(HIST)>2000: HIST.clear()
     HIST[(id,span)]=(time.time(),pts)
     return pts
+@app.get("/live")
+def live_all(): return live([dict(m) for m in list(LIVE.values())])
