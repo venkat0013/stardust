@@ -14,6 +14,7 @@ def ping():
     try: httpx.post(os.getenv("WORKER_URL","http://worker:8000"),timeout=2)
     except httpx.HTTPError: pass
 class Strategy(BaseModel):
+    name:str=Field("",max_length=40)
     keyword:str=Field(min_length=2,max_length=60)
     minutes:int=Field(ge=0,le=180)
     side:Literal["YES","NO"]
@@ -24,7 +25,7 @@ class Strategy(BaseModel):
     stop:float=Field(ge=0,lt=100)
 @app.get("/strategies")
 def strategies(u=Depends(user)):
-    with db() as c: return c.execute("SELECT s.*,(SELECT count(*) FROM runs r WHERE r.strategy_id=s.id) trades FROM strategies s WHERE user_id=%s ORDER BY id DESC LIMIT 50",(u["id"],)).fetchall()
+    with db() as c: return c.execute("SELECT s.*,count(r.market_id) trades,count(*) FILTER(WHERE r.exit_price>r.price) wins,count(*) FILTER(WHERE r.exit_price<r.price) losses,coalesce(sum((r.exit_price-r.price)*s.shares),0) pnl FROM strategies s LEFT JOIN runs r ON r.strategy_id=s.id WHERE s.user_id=%s GROUP BY s.id ORDER BY s.active DESC,s.id DESC",(u["id"],)).fetchall()
 @app.post("/strategies")
 def add(s:Strategy,u=Depends(user)):
     with db() as c:
@@ -32,9 +33,22 @@ def add(s:Strategy,u=Depends(user)):
         d={**s.model_dump(),"user_id":u["id"]}
         c.execute(f"INSERT INTO strategies({','.join(d)}) VALUES({','.join(['%s']*len(d))})",list(d.values()))
     ping(); return {}
-@app.post("/strategies/{sid}/stop")
-def stop(sid:int,u=Depends(user)):
-    with db() as c: c.execute("UPDATE strategies SET active=false WHERE id=%s AND user_id=%s",(sid,u["id"]))
+@app.post("/strategies/{sid}/{action}")
+def control(sid:int,action:Literal["start","stop","delete"],u=Depends(user)):
+    with db() as c:
+        c.execute("SELECT 1 FROM users WHERE id=%s FOR UPDATE",(u["id"],))
+        bot=c.execute("SELECT active FROM strategies WHERE id=%s AND user_id=%s FOR UPDATE",(sid,u["id"])).fetchone()
+        if not bot: raise HTTPException(404,"Unknown bot")
+        if action=="start":
+            if not bot["active"] and c.execute("SELECT count(*) n FROM strategies WHERE user_id=%s AND active",(u["id"],)).fetchone()["n"]>=10: raise HTTPException(400,"Limit of 10 running bots")
+            c.execute("UPDATE strategies SET active=true WHERE id=%s",(sid,))
+        elif action=="stop":
+            c.execute("UPDATE strategies SET active=false WHERE id=%s",(sid,))
+            c.execute("UPDATE runs SET closed=true WHERE strategy_id=%s AND NOT closed",(sid,))
+        else:
+            if bot["active"]: raise HTTPException(400,"Stop the bot first")
+            c.execute("DELETE FROM runs WHERE strategy_id=%s",(sid,))
+            c.execute("DELETE FROM strategies WHERE id=%s",(sid,))
     ping(); return {}
 @app.post("/order")
 def order(o:Order,u=Depends(user)):

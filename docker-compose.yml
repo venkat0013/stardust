@@ -2,6 +2,8 @@ x-s: &s
   build: .
   env_file: .env
   restart: unless-stopped
+  labels:
+    chaoslab: "true"
 services:
   auth:
     <<: *s

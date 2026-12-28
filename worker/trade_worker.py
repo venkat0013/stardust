@@ -30,6 +30,10 @@ def execute(c):
             if not m["open"] or p is None or not 0<p<1: raise ValueError("No tradable price right now")
             with c.transaction():
                 c.execute("SELECT 1 FROM users WHERE id=%s FOR UPDATE",(o["user_id"],))
+                if o["action"]=="SELL":
+                    free=c.execute("""SELECT coalesce((SELECT shares FROM positions WHERE user_id=%(user_id)s AND market_id=%(market_id)s AND side=%(side)s),0)
+                    -coalesce((SELECT sum(b.shares) FROM runs r JOIN strategies b ON b.id=r.strategy_id WHERE b.user_id=%(user_id)s AND r.market_id=%(market_id)s AND b.side=%(side)s AND NOT r.closed),0) AS n""",o).fetchone()["n"]
+                    if o["shares"]>float(free)+1e-9: raise ValueError("Not enough free shares. Stop any bot holding them first")
                 fill(c,o["user_id"],o["market_id"],m["title"],o["side"],o["action"],o["shares"],p)
                 done(c,o,"FILLED",p)
         except ValueError as e: done(c,o,"REJECTED",error=str(e))
@@ -44,6 +48,7 @@ def settle(c):
                 c.execute("SELECT 1 FROM users WHERE id=%s FOR UPDATE",(h["user_id"],))
                 for p in c.execute("SELECT * FROM positions WHERE user_id=%s AND market_id=%s",(h["user_id"],r["i"])).fetchall():
                     fill(c,p["user_id"],r["i"],p["title"],p["side"],"SELL",float(p["shares"]),1 if p["side"]==w else 0)
+            c.execute("UPDATE runs r SET closed=true,exit_price=CASE WHEN b.side=%s THEN 1 ELSE 0 END FROM strategies b WHERE b.id=r.strategy_id AND r.market_id=%s AND NOT r.closed",(w,r["i"]))
 wake=threading.Event(); dirty=threading.Event(); dirty.set()
 S={"list":[],"runs":{},"at":0}
 def reload(c):
@@ -64,7 +69,7 @@ def act(s,m):
         with db() as c, c.transaction():
             if not c.execute("SELECT 1 FROM strategies WHERE id=%s AND active FOR SHARE",(s["id"],)).fetchone(): return
             c.execute("SELECT 1 FROM users WHERE id=%s FOR UPDATE",(s["user_id"],))
-            if run_: ok=c.execute("UPDATE runs SET closed=true WHERE strategy_id=%s AND market_id=%s AND NOT closed RETURNING 1",key).fetchone()
+            if run_: ok=c.execute("UPDATE runs SET closed=true,exit_price=%s WHERE strategy_id=%s AND market_id=%s AND NOT closed RETURNING 1",(p,*key)).fetchone()
             else: ok=c.execute("INSERT INTO runs VALUES(%s,%s,%s) ON CONFLICT DO NOTHING RETURNING 1",(*key,p)).fetchone()
             if ok: fill(c,s["user_id"],m["id"],m["title"],s["side"],"SELL" if run_ else "BUY",s["shares"],p)
         S["runs"][key]={"price":p,"closed":bool(run_)}

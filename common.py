@@ -17,6 +17,8 @@ search_cache(key text PRIMARY KEY,ids bigint[],at timestamptz)
 strategies(id serial PRIMARY KEY,user_id int,keyword text,minutes int,side text,shares float,entry float,delay int,take float,stop float,active bool DEFAULT true)
 runs(strategy_id int,market_id bigint,price float,closed bool DEFAULT false,PRIMARY KEY(strategy_id,market_id))""".split("\n"):
             c.execute("CREATE TABLE IF NOT EXISTS "+s)
+        c.execute("ALTER TABLE strategies ADD COLUMN IF NOT EXISTS name text")
+        c.execute("ALTER TABLE runs ADD COLUMN IF NOT EXISTS exit_price float")
 def token(u): return jwt.encode({"sub":str(u["id"]),"role":u["role"],"exp":time.time()+86400},SECRET,"HS256")
 def user(authorization:str=Header("")):
     try: p=jwt.decode(authorization.removeprefix("Bearer "),SECRET,["HS256"])
