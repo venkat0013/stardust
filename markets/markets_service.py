@@ -1,6 +1,6 @@
 import os, re, time, threading, logging, httpx
-from urllib.parse import urlparse
-from datetime import datetime, timezone
+from urllib.parse import urlparse, quote
+from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI, HTTPException
 from common import *
 app=FastAPI(); init()
@@ -51,7 +51,7 @@ def loop():
             sync(full)
             if full: last=time.time()
         except Exception: logging.exception("sync failed")
-        time.sleep(60)
+        time.sleep(20)
 threading.Thread(target=loop,daemon=True).start()
 def live(rows):
     ids=[m["id"] for m in rows if short(m)]
@@ -125,16 +125,73 @@ def result(mid:int):
     return {"winner":None if not won else "YES" if won["indexSet"]==1 else "NO"}
 @app.get("/tags")
 def tags(): return sorted(list(TAGS),key=lambda t:-len(TAGS[t]))[:8]
-RANGES={"1D":(86400,"1h"),"1W":(7*86400,"1h"),"1M":(30*86400,"1d"),"ALL":(364*86400,"1w")}
+RANGES={"1H":(3600,"1m"),"1D":(86400,"1h"),"1W":(7*86400,"1h"),"1M":(30*86400,"1d"),"ALL":(364*86400,"1w")}
+STEP={"1m":60,"5m":300,"1h":3600,"1d":86400,"1w":7*86400}
+BOOKS={}; ASSETS={}
 @app.get("/history")
 def history(id:int,range:str="1M"):
-    span,res=RANGES.get(range,RANGES["1M"]); old=HIST.get((id,span))
-    if old and time.time()-old[0]<300: return old[1]
-    try: s=get(f"/v1/markets/{id}/timeseries",metric="chance",resolution=res,limit=250,**{"from":int(time.time()-span)})["data"]["series"]
-    except (httpx.HTTPError,KeyError): return []
-    pts=[[p["x"],p["y"]/100 if p["y"]>1 else p["y"]] for p in sorted(s,key=lambda p:p["x"])]
+    span,want=RANGES.get(range,RANGES["1M"]); old=HIST.get((id,span))
+    if old and time.time()-old[0]<(10 if span<=3600 else 60): return old[1]
+    pts=[]
+    for res in dict.fromkeys([want,"5m","1m"]):
+        try: s=get(f"/v1/markets/{id}/timeseries",metric="chance",resolution=res,limit=250,**{"from":int(time.time()-min(span,250*STEP[res]))})["data"]["series"]
+        except (httpx.HTTPError,KeyError): logging.warning("history failed for %s",id); break
+        pts=[[p["x"],p["y"]/100 if p["y"]>1 else p["y"]] for p in sorted(s,key=lambda p:p["x"])]
+        if len(pts)>1: break
     if len(HIST)>2000: HIST.clear()
     HIST[(id,span)]=(time.time(),pts)
     return pts
+@app.get("/book")
+def book(id:int):
+    old=BOOKS.get(id)
+    if old and time.time()-old[0]<2: return old[1]
+    try: d=get(f"/v1/markets/{id}/orderbook")["data"]
+    except (httpx.HTTPError,KeyError): raise HTTPException(502,"Order book unavailable")
+    out={"bids":sorted(d["bids"],reverse=True)[:8],"asks":sorted(d["asks"])[:8]}
+    if len(BOOKS)>2000: BOOKS.clear()
+    BOOKS[id]=(time.time(),out)
+    return out
+CANDLES={"1H":("1m",60),"1D":("15m",96),"1W":("1h",168),"1M":("4h",180),"ALL":("1d",365)}
+@app.get("/asset")
+def asset(symbol:str,range:str="1H"):
+    if symbol not in ("BTC","ETH","BNB","SOL","XRP","DOGE"): raise HTTPException(404,"Unknown asset")
+    iv,n=CANDLES.get(range,CANDLES["1H"]); old=ASSETS.get((symbol,iv))
+    if old and time.time()-old[0]<5: return old[1]
+    try:
+        r=httpx.get("https://data-api.binance.vision/api/v3/klines",params={"symbol":symbol+"USDT","interval":iv,"limit":n},timeout=10); r.raise_for_status()
+    except httpx.HTTPError: raise HTTPException(502,"Asset price unavailable")
+    out=[[k[0]//1000,float(k[4])] for k in r.json()]
+    ASSETS[(symbol,iv)]=(time.time(),out)
+    return out
 @app.get("/live")
 def live_all(): return live([dict(m) for m in list(LIVE.values())])
+# Recurring markets: predict.fun groups them in a series and each window is a "round"
+INFO={}; RND={}
+def info(mid):
+    if mid not in INFO:
+        m=get(f"/v1/markets/{mid}")["data"]
+        cat=get(f"/v1/categories/{quote(m['categorySlug'],safe='')}")["data"]
+        INFO[mid]=(cat["slug"],cat.get("seriesSlug"),[x["id"] for x in cat["markets"]].index(mid))
+    return INFO[mid]
+def rounds(series):
+    old=RND.get(series)
+    if not old or time.time()-old[0]>5:
+        every=get(f"/v1/series/{series}")["data"]["intervalSeconds"]
+        old=RND[series]=(time.time(),every,get(f"/v1/series/{series}/rounds")["data"])
+    return old[1],old[2]
+@app.get("/round/{mid}")
+def current_round(mid:int):
+    slug,series,i=info(mid); every=None
+    if series:
+        every,found=rounds(quote(series,safe=""))
+        cat=next((r for r in found if 0<(ts(r["endsAt"])-datetime.now(timezone.utc)).total_seconds()<=every),None)
+        if not cat: raise HTTPException(404,"No live round right now")
+        slug=cat["slug"]
+    if not series or not cat.get("markets"): cat=get(f"/v1/categories/{quote(slug,safe='')}")["data"]
+    rows=rows_of(cat); x=rows[min(i,len(rows)-1)]
+    x["fee"]=cat["markets"][min(i,len(rows)-1)].get("feeRateBps",0)
+    if every: x["starts"]=x["ends"]-timedelta(seconds=every)
+    if short(x): LIVE.update({r["id"]:r for r in rows})
+    else: keep(rows)
+    INFO[x["id"]]=(slug,series,i)
+    return x

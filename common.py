@@ -19,6 +19,13 @@ runs(strategy_id int,market_id bigint,price float,closed bool DEFAULT false,PRIM
             c.execute("CREATE TABLE IF NOT EXISTS "+s)
         c.execute("ALTER TABLE strategies ADD COLUMN IF NOT EXISTS name text")
         c.execute("ALTER TABLE runs ADD COLUMN IF NOT EXISTS exit_price float")
+        c.execute("ALTER TABLE strategies ADD COLUMN IF NOT EXISTS market_id bigint")
+        c.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS limit_price float")
+        for q in ("orders ADD COLUMN IF NOT EXISTS title text","strategies ADD COLUMN IF NOT EXISTS amount float","runs ADD COLUMN IF NOT EXISTS shares float",
+                  "runs ADD COLUMN IF NOT EXISTS status text","runs ADD COLUMN IF NOT EXISTS title text","runs ADD COLUMN IF NOT EXISTS at timestamptz DEFAULT now()"):
+            c.execute("ALTER TABLE "+q)
+        c.execute("UPDATE runs r SET shares=b.shares,status=CASE WHEN r.closed THEN 'CLOSED' ELSE 'OPEN' END FROM strategies b WHERE b.id=r.strategy_id AND r.status IS NULL")
+        c.execute("UPDATE strategies SET active=false WHERE market_id IS NULL")
 def token(u): return jwt.encode({"sub":str(u["id"]),"role":u["role"],"exp":time.time()+86400},SECRET,"HS256")
 def user(authorization:str=Header("")):
     try: p=jwt.decode(authorization.removeprefix("Bearer "),SECRET,["HS256"])
